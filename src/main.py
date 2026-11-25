@@ -1,77 +1,149 @@
 from utils import logger_config
-from ingestion.client import DataCollector, DataCollectorSync
+from ingestion.client import HttpClient
+from prefect import flow, task
+from prefect.tasks import exponential_backoff
+from models.cotizacion_model import Cotizacion
 import asyncio
-import time
+import csv
+from pathlib import Path
+from datetime import datetime
+import os
 
-BTC_PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd"
-ETH_PRICE_URL = "https://api.binance.com/api/v3/ticker/price?symbol=ETHUSD"
-XRP_PRICE_URL = "https://api.coinbase.com/v2/prices/XRP-USD/spot"
-DOGE_PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=dogecoin&vs_currencies=usd"
-URL_FAIL_404 = "https://falsa_error"
 
-URLS = {
-    "BTC": BTC_PRICE_URL,
-    "ETH": ETH_PRICE_URL,
-    "XRP": XRP_PRICE_URL,
-    "DOGE": DOGE_PRICE_URL
+BASE_URL = "https://api.coingecko.com/api/v3"
+
+URLS_DICT = {
+    'btc': "/simple/price"
 }
 
-def main_sync():
-    client = DataCollectorSync(8)
+ARCHIVO = Path("data", "output", "cotizacion_btc.csv")
 
+@task(
+    task_run_name="Consulta de cotizacion de una moneda", 
+    retries=3, 
+    retry_delay_seconds=exponential_backoff(backoff_factor=10),
+    timeout_seconds=30)
+async def consultar_cotizacion(moneda: str) -> str:
+    logger_config.logger.info(f"Consultando la cotizacion de {moneda}")
+    
+    endpoint = URLS_DICT[moneda]
 
-    start_time_sync = time.time()
-    logger_config.logger.info("Comienzo del script de llamadas sincrónicas")
-
-    resultado = []
-
-    for name, url in URLS.items():
+    async with HttpClient(
+        base_url = BASE_URL,
+        timeout = 15
+    ) as client: 
         try:
-            resultado.append(client.get_data(name, url))
+            response = await client.get(endpoint,
+                params={
+                    'ids': 'bitcoin',
+                    'vs_currencies': 'usd'
+                }
+            )
+            
+
+            logger_config.logger.info(f"Status: {response.status_code}")
+            logger_config.logger.info(f"URL final: {response.url}")
+            logger_config.logger.info(f"Contenido RAW: {response.text}")
+
+            response.raise_for_status()
+            
+            data = response.json()
+
+            logger_config.logger.info(f"Json recibido: {data}")
+            
+            return data
         except Exception as e:
             logger_config.logger.error(f"Error al obtener datos: {e}")
-            
-    final_time = time.time() - start_time_sync
+            raise
 
-    logger_config.logger.info("Fin del script de llamadas sincrónicas")    
-    logger_config.logger.info(f"Tiempo de ejecución: {final_time} segundos")
+@task(task_run_name="Procesamiento de datos para guardar en csv")
+def procesar_datos(data: str) -> Cotizacion:
+    logger_config.logger.info(f"Procesando los datos: {data}")
+    try:
+        value = data['bitcoin']['usd']
+        cotizacion = Cotizacion(moneda="bitcoin", cotizacion=value)
 
-    for i in resultado:
-        logger_config.logger.info(f"Resultado de las llamadas sincrónicas: {i}")
-
-    return final_time
-
-async def main():
-
-    logger_config.logger.info("Comienzo de las consulta asyncronas")
-
-    time_start = time.time()
-    time_final = 0
-
-    async with DataCollector(timeout=4) as client:
-        urls_copy = URLS.copy()
-        urls_copy.update({"FAIL_404": URL_FAIL_404})
-
-        tasks = [client.safe_fetch(name, url) for name, url in urls_copy.items()]
-        results = await asyncio.gather(*tasks)
-
-        for item in results:
-            if item["ok"]:
-                print(f"[OK] {item['name']}: {item['data']}")
-            else:
-                print(f"[ERR] {item['name']}: {item['error']}")
-
-        time_end = time.time()
-        time_final = time_end - time_start
+        logger_config.logger.info(f"Cotizacion obtenida: {cotizacion}")
         
-        logger_config.logger.info(f"Tiempo de ejecución: {time_final} segundos")
+        return cotizacion
+    except Exception as e:
+        logger_config.logger.error(f"Error al procesar datos: {e}")
+        raise
 
-        return time_final
+@task(task_run_name="Enriquecimiento de datos")
+def enriquecer_datos(data: Cotizacion) -> Cotizacion:
+    logger_config.logger.info(f"Enriqueciendo datos para la cotizacion de {data.moneda}")
+    try:
+        with open(ARCHIVO, "r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            ultima = None
+
+            for fila in reader:
+                ultima = fila
+
+            if ultima is None:
+                return None
+
+            cotizacion_anterior = Cotizacion(
+                moneda=ultima["moneda"],
+                cotizacion=float(ultima["cotizacion"])
+            )
+
+            data.calcular_variacion_porcentual(cotizacion_anterior.cotizacion)
+            
+            return data
+
+    except FileNotFoundError:
+        logger_config.logger.info(f"No se encontro el archivo")
+        raise
+
+    except Exception as e:
+        logger_config.logger.error(f"Error al enriquecer datos: {e}")
+        raise
+
+
+@task(task_run_name="Guardar datos en csv")
+def guardar_datos(data: Cotizacion) -> None:
+    logger_config.logger.info("Guardando datos")
+
+    try:
+        archivo_existe = os.path.exists(ARCHIVO)
+
+        with open(ARCHIVO, "a", newline="", encoding="utf-8") as f:
+            campos = data.campos()
+            writer = csv.DictWriter(f, fieldnames=campos)
+
+            # Escribir encabezados solamente si el archivo es nuevo
+            if not archivo_existe or os.path.getsize(ARCHIVO) == 0:
+                writer.writeheader()
+
+            writer.writerow(data.to_dict())
+
+        logger_config.logger.info("Cotizacion guardada correctamente")
+
+    except Exception as e:
+        logger_config.logger.error(f"Error al guardar datos: {e}")
+        raise
+
+@flow(
+    name="cotizacion-btc", 
+    retries=2,
+    retry_delay_seconds=10,
+    timeout_seconds=30
+)
+async def flujo_main():
+    response = await consultar_cotizacion("btc")
+
+    if response is not None:
+        logger_config.logger.info(f"Respuesta: {response}")
+        datos_procesado = procesar_datos(response)
+        enriquecer_datos(datos_procesado)
+        guardar_datos(datos_procesado)
+    else:
+        logger_config.logger.error(f"No se pudo obtener la cotizacion de la moneda")
 
 
 if __name__ == '__main__':
-    logger_config.logger.info("Comienzo del script de consultas. ")
-    time_async = asyncio.run(main())
-    time_sync = main_sync()
-
-    logger_config.logger.info(f"Diferencia de tiempo entre llamadas sincrónicas y asincrónicas. Las llamadas asyncronas son mas rapidas por: {time_sync - time_async} segundos")
+    flujo_main.serve(
+        cron="*/1 * * * *"
+    )
