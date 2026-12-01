@@ -1,6 +1,5 @@
-
-import sys
 import os
+import sys
 
 # Mostrar la versión de Python instalada
 print("Versión de Python:")
