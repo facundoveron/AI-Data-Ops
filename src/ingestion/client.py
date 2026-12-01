@@ -1,5 +1,5 @@
-from typing import Any
 from types import TracebackType
+from typing import Any
 
 import httpx
 
@@ -17,7 +17,6 @@ class HttpResponseError(HttpClientError):
 
 
 class HttpClient:
-
     def __init__(
         self,
         base_url: str,
@@ -68,8 +67,7 @@ class HttpClient:
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             raise RuntimeError(
-                "HttpClient is not initialized. "
-                "Use 'async with' or call 'open()'."
+                "HttpClient is not initialized. Use 'async with' or call 'open()'."
             )
 
         return self._client
@@ -95,14 +93,10 @@ class HttpClient:
             return response
 
         except httpx.HTTPStatusError as exc:
-            raise HttpResponseError(
-                f"HTTP error: {exc.response.status_code}"
-            ) from exc
+            raise HttpResponseError(f"HTTP error: {exc.response.status_code}") from exc
 
         except httpx.RequestError as exc:
-            raise HttpRequestError(
-                f"Request failed: {exc}"
-            ) from exc
+            raise HttpRequestError(f"Request failed: {exc}") from exc
 
     async def get(self, endpoint: str, **kwargs):
         return await self.request("GET", endpoint, **kwargs)
